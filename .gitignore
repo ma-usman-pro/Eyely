@@ -1,0 +1,30 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing / secrets
+*.keystore
+*.jks
+keystore.properties
+.env
+.env.*
+
+# AI model files (downloaded and checksum-verified by the app)
+*.onnx
+*.litertlm
+*.tflite
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db

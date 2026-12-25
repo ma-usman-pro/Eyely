@@ -1,0 +1,1 @@
+{"wake_word":"Eyely","sample_rate":16000,"chunk_samples":1280,"mel_history_samples":480,"mel_bins":32,"embedding_window_frames":76,"embedding_dim":96,"classifier_window":16,"threshold":0.5,"required_consecutive":2,"cooldown_ms":2000,"splits":{"train":0.7,"validation":0.15,"test":0.15},"split_by":"speaker"}

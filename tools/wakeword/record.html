@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eyely Wake Word Recorder</title>
+<style>
+body{font-family:system-ui;background:#131B2B;color:#fff;max-width:760px;margin:auto;padding:24px;line-height:1.5}
+button{background:#CFEAE0;color:#131B2B;border:0;border-radius:999px;padding:14px 24px;font-size:17px;margin:6px;cursor:pointer}
+button:disabled{opacity:.4;cursor:not-allowed}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:3px solid #5B91A3;outline-offset:2px}
+select,input{font-size:17px;padding:10px;border-radius:10px}
+#prompt{font-size:42px;color:#CFEAE0}
+label{display:block;margin:14px 0}
+#status{font-size:18px}
+li{margin:10px 0}
+a{color:#CFEAE0}
+</style></head><body>
+<h1>Eyely Wake Word Recorder</h1>
+<p>Local only. Nothing is uploaded. Accepted recordings download to this device as 16 kHz mono PCM WAV, with a manifest JSON.</p>
+<label>Speaker ID (use a code, not your full name) <input id="speaker" value="speaker01" autocomplete="off"></label>
+<label>Category <select id="kind"><option value="positive">Positive: Eyely</option><option value="negative">Negative similar words</option></select></label>
+<label>Phrase to say <input id="phrase" value="Eyely" autocomplete="off"></label>
+<button id="next" type="button">Next suggested negative phrase</button>
+<label>Distance <select id="dist"><option>0.3m</option><option>1m</option><option>2m</option></select></label>
+<label>Volume <select id="vol"><option>quiet</option><option>normal</option><option>loud</option></select></label>
+<label>Dataset split <select id="split"><option value="training">Training</option><option value="evaluation">Held-out evaluation</option></select></label>
+<p>Evaluation recordings must never be used for training. Choose the split before recording.</p>
+<div id="prompt" aria-label="Phrase prompt">Eyely</div>
+<p>Say it naturally once, then stop. Listen to playback before accepting.</p>
+<label><input type="checkbox" id="consent"> I consent to this recording being used to train and evaluate the Eyely wake word. I can withdraw consent, which deletes my session recordings and manifest entries.</label>
+<div>
+<button id="rec" type="button" disabled>Start recording</button>
+<button id="stop" type="button" disabled>Stop</button>
+</div>
+<p id="status" role="status" aria-live="polite">State: idle. Tick consent to enable recording.</p>
+<p id="stats" aria-live="polite">Not recorded yet.</p>
+<audio id="player" controls aria-label="Playback of last recording"></audio>
+<div>
+<button id="accept" type="button" disabled>Accept recording</button>
+<button id="reject" type="button" disabled>Reject recording</button>
+</div>
+<h2>Accepted this session</h2>
+<ul id="accepted"></ul>
+<button id="manifestDl" type="button" disabled>Download manifest JSON</button>
+<button id="withdraw" type="button">Withdraw consent and delete my session recordings</button>
+<script>
+"use strict";
+const NEGATIVES=["daily","really","ideally","family","highly","I lee","my family daily","really ideally"];
+function validateRecording(samples,sampleRate){
+  const errors=[];let peak=0,clip=0,silent=0;
+  for(const v of samples){const a=Math.abs(v);peak=Math.max(peak,a);if(a>0.99)clip++;if(a<0.01)silent++;}
+  const duration=sampleRate?samples.length/sampleRate:0;
+  if(sampleRate!==16000)errors.push("sample rate must be 16000 after conversion");
+  if(duration<0.2||duration>10)errors.push("duration out of range");
+  if(peak<0.01)errors.push("near silence");
+  if(samples.length&&clip/samples.length>0.01)errors.push("clipping");
+  return {valid:errors.length===0,errors,duration_seconds:duration,peak,clipping_samples:clip,silence_percent:samples.length?100*silent/samples.length:100};
+}
+function resampleTo16k(samples,srcRate){
+  const ratio=srcRate/16000,outLen=Math.floor(samples.length/ratio),out=new Float32Array(outLen);
+  for(let i=0;i<outLen;i++){const pos=i*ratio,lo=Math.floor(pos),hi=Math.min(lo+1,samples.length-1),f=pos-lo;out[i]=samples[lo]*(1-f)+samples[hi]*f;}
+  return out;
+}
+function encodeWav(samples){
+  const buf=new ArrayBuffer(44+samples.length*2),v=new DataView(buf);
+  const ws=(o,s)=>{for(let i=0;i<s.length;i++)v.setUint8(o+i,s.charCodeAt(i));};
+  ws(0,"RIFF");v.setUint32(4,36+samples.length*2,true);ws(8,"WAVEfmt ");v.setUint32(16,16,true);
+  v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,16000,true);v.setUint32(28,32000,true);
+  v.setUint16(32,2,true);v.setUint16(34,16,true);ws(36,"data");v.setUint32(40,samples.length*2,true);
+  samples.forEach((s,i)=>v.setInt16(44+i*2,Math.max(-32768,Math.min(32767,Math.round(s*32767))),true));
+  return buf;
+}
+async function sha256Hex(buf){
+  const digest=await crypto.subtle.digest("SHA-256",buf);
+  return [...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,"0")).join("");
+}
+function buildManifestEntry(meta){
+  if(meta.consent!==true)throw new Error("consent required");
+  if(!meta.speaker_id)throw new Error("speaker_id required");
+  if(!meta.phrase)throw new Error("phrase required");
+  if(!["positive","negative"].includes(meta.category))throw new Error("category must be positive or negative");
+  const split=meta.split||"training";
+  if(!["training","evaluation"].includes(split))throw new Error("split must be training or evaluation");
+  return {file:meta.file,speaker_id:meta.speaker_id,phrase:meta.phrase,category:meta.category,label:meta.category,
+    distance:meta.distance,volume:meta.volume,split,consent:true,timestamp:meta.timestamp,sha256:meta.sha256,
+    sample_rate:16000,channels:1,duration_seconds:meta.duration_seconds};
+}
+function isDuplicate(hash,entries){return entries.some(e=>e.sha256===hash);}
+function deleteEntry(entries,hash){return entries.filter(e=>e.sha256!==hash);}
+function withdrawEntries(entries,speakerId){return entries.filter(e=>e.speaker_id!==speakerId);}
+if(typeof module!=="undefined"&&module.exports){
+  module.exports={validateRecording,resampleTo16k,encodeWav,sha256Hex,buildManifestEntry,isDuplicate,deleteEntry,withdrawEntries,NEGATIVES};
+}
+if(typeof document!=="undefined"){
+const $=id=>document.getElementById(id);
+let idx=0,stream=null,ctx=null,proc=null,src=null,chunks=[],recording=false,pending=null,accepted=[];
+function setState(state,msg){$("status").textContent="State: "+state+". "+msg;}
+function syncPhrase(){
+  if($("kind").value==="positive"){$("phrase").value="Eyely";$("phrase").readOnly=true;}
+  else{$("phrase").readOnly=false;if($("phrase").value==="Eyely")$("phrase").value=NEGATIVES[idx%NEGATIVES.length];}
+  $("prompt").textContent=$("phrase").value;
+}
+$("kind").onchange=syncPhrase;
+$("phrase").oninput=()=>{$("prompt").textContent=$("phrase").value;};
+$("next").onclick=()=>{idx++;if($("kind").value==="negative")$("phrase").value=NEGATIVES[idx%NEGATIVES.length];syncPhrase();$("phrase").focus();};
+$("consent").onchange=()=>{
+  $("rec").disabled=!$("consent").checked;
+  setState("idle",$("consent").checked?"Consent given. Ready to record.":"Consent not given. Recording disabled.");
+};
+$("rec").onclick=async()=>{
+  if(!$("consent").checked){setState("error","Consent is required before recording.");return;}
+  if(!$("phrase").value.trim()){setState("error","Enter a phrase first.");$("phrase").focus();return;}
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false}});
+  }catch(e){setState("error","Microphone access failed: "+e.message);return;}
+  ctx=new AudioContext();src=ctx.createMediaStreamSource(stream);proc=ctx.createScriptProcessor(4096,1,1);chunks=[];
+  proc.onaudioprocess=e=>{if(recording)chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));};
+  src.connect(proc);proc.connect(ctx.destination);recording=true;
+  $("rec").disabled=true;$("stop").disabled=false;$("accept").disabled=true;$("reject").disabled=true;
+  setState("recording","Say: "+$("phrase").value);
+};
+$("stop").onclick=async()=>{
+  recording=false;$("stop").disabled=true;setState("processing","Validating recording.");
+  try{proc.disconnect();src.disconnect();stream.getTracks().forEach(t=>t.stop());}catch(e){}
+  const len=chunks.reduce((a,c)=>a+c.length,0),all=new Float32Array(len);let o=0;
+  chunks.forEach(c=>{all.set(c,o);o+=c.length;});
+  const samples=resampleTo16k(all,ctx.sampleRate);
+  const check=validateRecording(samples,16000);
+  const buf=encodeWav(samples),hash=await sha256Hex(buf);
+  const stamp=new Date().toISOString();
+  const file=$("speaker").value+"_"+$("kind").value+"_"+$("dist").value+"_"+$("vol").value+"_"+Date.now()+".wav";
+  pending={buf,hash,check,file,meta:{file,speaker_id:$("speaker").value.trim(),phrase:$("phrase").value.trim(),
+    category:$("kind").value,distance:$("dist").value,volume:$("vol").value,split:$("split").value,consent:$("consent").checked,
+    timestamp:stamp,sha256:hash,duration_seconds:check.duration_seconds}};
+  $("player").src=URL.createObjectURL(new Blob([buf],{type:"audio/wav"}));
+  $("stats").textContent="Duration "+check.duration_seconds.toFixed(2)+"s, peak "+(check.peak*100).toFixed(0)+
+    "%, clipping samples "+check.clipping_samples+", near-silence "+check.silence_percent.toFixed(0)+"%. SHA-256 "+hash;
+  if(!check.valid){setState("rejected","Invalid recording: "+check.errors.join(", ")+". Record again.");$("accept").disabled=true;$("reject").disabled=false;}
+  else if(isDuplicate(hash,accepted.map(a=>a.entry))){setState("rejected","Duplicate of an accepted recording.");$("accept").disabled=true;$("reject").disabled=false;}
+  else{setState("processing","Listen to playback, then accept or reject.");$("accept").disabled=false;$("reject").disabled=false;}
+  $("rec").disabled=!$("consent").checked;
+};
+function renderAccepted(){
+  const ul=$("accepted");ul.innerHTML="";
+  accepted.forEach(item=>{
+    const li=document.createElement("li");
+    li.textContent=item.entry.file+" | "+item.entry.phrase+" | "+item.entry.category+" | "+item.entry.distance+" | "+item.entry.volume+" | "+item.entry.split+" ";
+    const dl=document.createElement("a");dl.href=item.url;dl.download=item.entry.file;dl.textContent="Download WAV";li.appendChild(dl);
+    const del=document.createElement("button");del.type="button";del.textContent="Delete";
+    del.setAttribute("aria-label","Delete recording "+item.entry.file);
+    del.onclick=()=>{URL.revokeObjectURL(item.url);accepted=accepted.filter(a=>a.entry.sha256!==item.entry.sha256);renderAccepted();setState("saved","Recording deleted.");};
+    li.appendChild(del);ul.appendChild(li);
+  });
+  $("manifestDl").disabled=accepted.length===0;
+}
+$("accept").onclick=()=>{
+  if(!pending||!pending.check.valid)return;
+  try{
+    const entry=buildManifestEntry(pending.meta);
+    if(isDuplicate(entry.sha256,accepted.map(a=>a.entry))){setState("rejected","Duplicate recording.");return;}
+    const url=URL.createObjectURL(new Blob([pending.buf],{type:"audio/wav"}));
+    accepted.push({entry,url});pending=null;$("accept").disabled=true;$("reject").disabled=true;
+    renderAccepted();setState("saved","Recording accepted. Download the WAV and manifest when done.");
+  }catch(e){setState("error",e.message);}
+};
+$("reject").onclick=()=>{pending=null;$("accept").disabled=true;$("reject").disabled=true;$("player").removeAttribute("src");setState("rejected","Recording discarded.");};
+$("manifestDl").onclick=()=>{
+  const text=JSON.stringify(accepted.map(a=>a.entry),null,2);
+  const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([text],{type:"application/json"}));
+  a.download="eyely-wakeword-manifest.json";a.click();setState("saved","Manifest downloaded.");
+};
+$("withdraw").onclick=()=>{
+  const speaker=$("speaker").value.trim();
+  accepted.filter(a=>a.entry.speaker_id===speaker).forEach(a=>URL.revokeObjectURL(a.url));
+  accepted=accepted.filter(a=>a.entry.speaker_id!==speaker);
+  pending=null;$("consent").checked=false;$("rec").disabled=true;$("accept").disabled=true;$("reject").disabled=true;
+  renderAccepted();setState("idle","Consent withdrawn. Session recordings and manifest entries for "+speaker+" deleted.");
+};
+syncPhrase();
+}
+</script></body></html>

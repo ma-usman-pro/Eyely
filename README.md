@@ -34,7 +34,7 @@ AI model files are not committed either — Eyely downloads and verifies them on
 
 ## Status
 
-Final-year project, actively developed in stages. Stage reports in this repository document what is implemented, tested, and still awaiting physical-device verification — implemented is not claimed as device-verified until it has been run on a real phone.
+Final-year project, actively developed in stages. Implemented is not claimed as device-verified until it has been run on a real phone.
 
 ## Contributing
 
